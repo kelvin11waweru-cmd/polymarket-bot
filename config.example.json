@@ -1,0 +1,39 @@
+{
+  "mode": "dry_run",
+  "poll_interval_seconds": 2.0,
+  "market_lookup": {
+    "asset": "BTC",
+    "window_minutes": 5,
+    "max_candidates": 10,
+    "target_slug": null
+  },
+  "risk": {
+    "max_notional_per_trade_usd": 50.0,
+    "max_open_notional_usd": 150.0,
+    "max_daily_loss_usd": 75.0,
+    "min_edge_bps": 40,
+    "max_spread_cents": 4,
+    "cooldown_seconds": 20
+  },
+  "strategy": {
+    "require_orderbook_depth": true,
+    "min_top_level_size": 25.0,
+    "allow_momentum_entries": false,
+    "allow_spread_capture": true,
+    "min_imbalance_ratio": 0.15,
+    "min_cross_market_dislocation_cents": 1.0
+  },
+  "paper": {
+    "enabled": true,
+    "journal_path": "logs/paper_trades.jsonl",
+    "fee_bps": 0.0,
+    "slippage_cents": 1.0,
+    "max_hold_seconds": 45
+  },
+  "replay": {
+    "snapshot_path": "logs/market_snapshots.jsonl"
+  },
+  "analysis": {
+    "log_path": "logs/embed_analyses.jsonl"
+  }
+}
