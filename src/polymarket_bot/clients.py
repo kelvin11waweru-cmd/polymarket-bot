@@ -236,13 +236,10 @@ def _event_markets(event: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _matches_btc_five_minute_market(text: str) -> bool:
     normalized = text.lower()
-    btc_markers = ("btc", "bitcoin")
-    time_markers = ("5 minute", "5-minute", "5 minutes", "5m")
-    direction_markers = ("up or down", "up/down", "updown", "up", "down")
+    # Broaden filter: any market with 'btc' and '5' and 'minute' is considered
     return (
-        any(marker in normalized for marker in btc_markers)
-        and any(marker in normalized for marker in time_markers)
-        and any(marker in normalized for marker in direction_markers)
+        ("btc" in normalized or "bitcoin" in normalized)
+        and ("5 minute" in normalized or "5-minute" in normalized or "5 minutes" in normalized or "5m" in normalized)
     )
 
 

@@ -59,6 +59,8 @@ python -m polymarket_bot extract-slug "https://polymarket.com/event/btc-updown-5
 python -m polymarket_bot analyze-embed "https://polymarket.com/event/btc-updown-5m-1776126300"
 python -m polymarket_bot auto-analyze --iterations 3 --limit 5
 python -m polymarket_bot capture-daemon --iterations 0 --limit 5 --summary-every 10
+python -m polymarket_bot serve-dashboard --host 127.0.0.1 --port 8765
+python scripts/serve_dashboard.py
 python -m polymarket_bot report-analyses
 python -m polymarket_bot watch-live --iterations 5
 python -m polymarket_bot paper-live --iterations 10
@@ -67,6 +69,7 @@ python -m polymarket_bot replay
 ```
 
 `analyze-embed` appends structured records to `logs/embed_analyses.jsonl` by default.
+`capture-daemon` also writes unattended run events to `logs/daemon_events.jsonl` and a live summary snapshot to `logs/daemon_summary.json`.
 
 ## Notes
 

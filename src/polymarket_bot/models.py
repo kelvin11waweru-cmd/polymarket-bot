@@ -20,6 +20,9 @@ class RiskConfig:
     min_edge_bps: int = 40
     max_spread_cents: int = 4
     cooldown_seconds: int = 20
+    enable_dynamic_sizing: bool = True
+    stop_loss_pct: float = 0.05  # 5% stop loss
+    take_profit_pct: float = 0.10  # 10% take profit
 
 
 @dataclass(slots=True)
@@ -30,6 +33,8 @@ class StrategyConfig:
     allow_spread_capture: bool = True
     min_imbalance_ratio: float = 0.15
     min_cross_market_dislocation_cents: float = 1.0
+    momentum_threshold: float = 0.005  # 0.5% change
+    imbalance_trend_threshold: float = 0.02
 
 
 @dataclass(slots=True)
@@ -52,6 +57,20 @@ class AnalysisConfig:
 
 
 @dataclass(slots=True)
+class DaemonConfig:
+    event_log_path: str = "logs/daemon_events.jsonl"
+    summary_path: str = "logs/daemon_summary.json"
+
+
+@dataclass(slots=True)
+class DashboardConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    recent_limit: int = 20
+    refresh_seconds: int = 5
+
+
+@dataclass(slots=True)
 class BotConfig:
     mode: str = "dry_run"
     poll_interval_seconds: float = 2.0
@@ -61,6 +80,8 @@ class BotConfig:
     paper: PaperConfig = field(default_factory=PaperConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
+    daemon: DaemonConfig = field(default_factory=DaemonConfig)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "BotConfig":
@@ -73,6 +94,8 @@ class BotConfig:
             paper=PaperConfig(**payload.get("paper", {})),
             replay=ReplayConfig(**payload.get("replay", {})),
             analysis=AnalysisConfig(**payload.get("analysis", {})),
+            daemon=DaemonConfig(**payload.get("daemon", {})),
+            dashboard=DashboardConfig(**payload.get("dashboard", {})),
         )
 
 

@@ -35,5 +35,15 @@
   },
   "analysis": {
     "log_path": "logs/embed_analyses.jsonl"
+  },
+  "daemon": {
+    "event_log_path": "logs/daemon_events.jsonl",
+    "summary_path": "logs/daemon_summary.json"
+  },
+  "dashboard": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "recent_limit": 20,
+    "refresh_seconds": 5
   }
 }

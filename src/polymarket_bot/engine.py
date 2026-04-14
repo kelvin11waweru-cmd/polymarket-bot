@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import requests
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
 from polymarket_bot.models import (
     BotConfig,
     MarketCandidate,
@@ -13,6 +17,20 @@ from polymarket_bot.models import (
 class StrategyEngine:
     def __init__(self, config: BotConfig) -> None:
         self.config = config
+        self.previous_midpoints: dict[str, float] = {}
+        self.previous_imbalances: dict[str, float] = {}
+        self.btc_price: float | None = None
+        self.ml_model = LogisticRegression()
+        self.scaler = StandardScaler()
+        self.is_trained = False
+
+    def fetch_btc_price(self) -> float | None:
+        try:
+            response = requests.get("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", timeout=5)
+            data = response.json()
+            return data.get("bitcoin", {}).get("usd")
+        except Exception:
+            return None
 
     def evaluate_market(
         self,
@@ -70,6 +88,7 @@ class StrategyEngine:
         market: MarketCandidate,
         books_by_outcome: dict[str, OrderBook],
     ) -> MarketSignalReport:
+        self.btc_price = self.fetch_btc_price()
         outcome_signals: list[OutcomeSignal] = []
 
         for outcome_name, token_id in market.outcome_token_map().items():
@@ -80,6 +99,9 @@ class StrategyEngine:
             midpoint = _midpoint(book)
             spread_cents = _spread_cents(book)
             imbalance_ratio = _imbalance_ratio(book)
+            momentum = self._calculate_momentum(outcome_name, midpoint)
+            imbalance_trend = self._calculate_imbalance_trend(outcome_name, imbalance_ratio)
+            ml_score = self._ml_prediction(midpoint, spread_cents, imbalance_ratio, momentum, self.btc_price)
             reference_price = midpoint
 
             if midpoint is not None and spread_cents is not None:
@@ -90,6 +112,15 @@ class StrategyEngine:
                 book=book,
                 reference_price=reference_price,
             )
+
+            # Enhance decision with new signals
+            if decision.action == "watch":
+                if momentum > 0.01 and outcome_name == "UP":  # Momentum up for UP
+                    decision.reason += f" Momentum positive ({momentum:.4f})."
+                if imbalance_trend > 0.05:
+                    decision.reason += f" Imbalance increasing ({imbalance_trend:.4f})."
+                if ml_score > 0.6:
+                    decision.reason += f" ML confidence high ({ml_score:.2f})."
 
             if (
                 decision.action == "watch"
@@ -115,6 +146,11 @@ class StrategyEngine:
                     decision=decision,
                 )
             )
+
+            # Update previous data
+            if midpoint is not None:
+                self.previous_midpoints[outcome_name] = midpoint
+            self.previous_imbalances[outcome_name] = imbalance_ratio
 
         combined_midpoint_sum = _combined_midpoint_sum(outcome_signals)
         dislocation_cents = None
@@ -147,6 +183,26 @@ class StrategyEngine:
             cross_market_dislocation_cents=dislocation_cents,
             outcome_signals=outcome_signals,
         )
+
+    def _calculate_momentum(self, outcome_name: str, current_midpoint: float | None) -> float:
+        if current_midpoint is None or outcome_name not in self.previous_midpoints:
+            return 0.0
+        prev = self.previous_midpoints[outcome_name]
+        return (current_midpoint - prev) / prev if prev != 0 else 0.0
+
+    def _calculate_imbalance_trend(self, outcome_name: str, current_imbalance: float) -> float:
+        if outcome_name not in self.previous_imbalances:
+            return 0.0
+        prev = self.previous_imbalances[outcome_name]
+        return current_imbalance - prev
+
+    def _ml_prediction(self, midpoint: float | None, spread_cents: float | None, imbalance: float, momentum: float, btc_price: float | None) -> float:
+        if not self.is_trained or midpoint is None or spread_cents is None or btc_price is None:
+            return 0.5  # Neutral
+        features = [[midpoint, spread_cents, imbalance, momentum, btc_price]]
+        features_scaled = self.scaler.transform(features)
+        prob = self.ml_model.predict_proba(features_scaled)[0][1]  # Prob of UP
+        return prob
 
 
 def _midpoint(book: OrderBook) -> float | None:

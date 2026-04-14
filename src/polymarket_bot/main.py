@@ -5,18 +5,27 @@ import json
 import sys
 import time
 from dataclasses import asdict
+from datetime import UTC, datetime
 from time import time as now_ts
 from urllib.error import HTTPError, URLError
 
 from polymarket_bot.analysis_log import AnalysisLog
 from polymarket_bot.clients import ClobClient, GammaClient
 from polymarket_bot.config import load_config
+from polymarket_bot.daemon_log import DaemonLog
+from polymarket_bot.dashboard import DashboardServerConfig, serve_dashboard
 from polymarket_bot.embed import extract_slug
 from polymarket_bot.engine import StrategyEngine
 from polymarket_bot.models import BotConfig, MarketCandidate, MarketSnapshot, OrderBook
 from polymarket_bot.paper import PaperTrader
+from polymarket_bot.live_trader import LiveTrader
 from polymarket_bot.replay import SnapshotStore
-from polymarket_bot.reporting import build_analysis_report, build_analysis_summary, load_analysis_records
+from polymarket_bot.reporting import (
+    analysis_summary_dict,
+    build_analysis_report,
+    build_analysis_summary,
+    load_analysis_records,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,6 +94,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Summarize the structured embed analysis log.",
     )
 
+    dashboard = subparsers.add_parser(
+        "serve-dashboard",
+        help="Run the local web dashboard for collector status and analysis logs.",
+    )
+    dashboard.add_argument("--host", default=None, help="Optional host override.")
+    dashboard.add_argument("--port", type=int, default=None, help="Optional port override.")
+
     inspect = subparsers.add_parser("inspect-book", help="Inspect one token's public order book.")
     inspect.add_argument("token_id", help="Polymarket CLOB token id.")
     inspect.add_argument("--outcome", default="UNKNOWN", help="Outcome label for dry-run evaluation.")
@@ -97,6 +113,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_config(args.config)
+
+    # Determine trading mode
+    trading_mode = getattr(config, "mode", "dry_run")
+    # Credentials for live trading (should be set in config or env)
+    signer = getattr(config, "signer", None)
+    api_creds = getattr(config, "api_creds", None)
+    signature_type = getattr(config, "signature_type", None)
+    funder_address = getattr(config, "funder_address", None)
 
     match args.command:
         case "roadmap":
@@ -114,7 +138,56 @@ def main(argv: list[str] | None = None) -> int:
         case "watch-live":
             return _run_watch_live(config, args.iterations, args.slug)
         case "paper-live":
-            return _run_paper_live(config, args.iterations, args.slug)
+            if trading_mode == "live":
+                return _run_live_trading(config, args.iterations, args.slug, signer, api_creds, signature_type, funder_address)
+            else:
+                return _run_paper_live(config, args.iterations, args.slug)
+        def _run_live_trading(config: BotConfig, iterations: int, slug: str | None, signer, api_creds, signature_type, funder_address) -> int:
+            """Run live trading using MCP server integration."""
+            engine = StrategyEngine(config)
+            trader = LiveTrader(config, signer, api_creds, signature_type, funder_address)
+            resolved = _load_market_books(config, slug)
+            if resolved is None:
+                return 1
+            market, books_by_outcome = resolved
+
+            print(f"LIVE trading market: {market.question}")
+            print(f"slug={market.slug}")
+            print(f"end_date={market.end_date}")
+
+            for iteration in range(1, iterations + 1):
+                if iteration > 1:
+                    refreshed = _load_market_books(config, slug, quiet=True)
+                    if refreshed is None:
+                        return 1
+                    market, books_by_outcome = refreshed
+
+                report = engine.evaluate_binary_market(market=market, books_by_outcome=books_by_outcome)
+                print("")
+                print(f"iteration={iteration}")
+                print(f"headline_action={report.headline_action}")
+                print(f"selected_outcome={report.selected_outcome}")
+                print(f"headline_reason={report.headline_reason}")
+                # Place order if signal is strong
+                if report.headline_action == "watch" and report.selected_outcome:
+                    signal = next((s for s in report.outcome_signals if s.outcome_name == report.selected_outcome), None)
+                    if signal and signal.midpoint:
+                        # Example: Place a BUY order for selected outcome
+                        token_id = signal.token_id
+                        price = min(0.9999, signal.midpoint + config.paper.slippage_cents / 100)
+                        size = config.risk.max_notional_per_trade_usd / price
+                        side = "BUY" if report.selected_outcome.upper() == "UP" else "SELL"
+                        tick_size = books_by_outcome[report.selected_outcome].tick_size or 0.01
+                        neg_risk = False
+                        print(f"Placing LIVE order: token_id={token_id} price={price} size={size} side={side}")
+                        try:
+                            resp = trader.place_order(token_id, price, size, side, tick_size, neg_risk)
+                            print(f"Order response: {resp}")
+                        except Exception as e:
+                            print(f"Order placement failed: {e}")
+                if iteration < iterations:
+                    time.sleep(config.poll_interval_seconds)
+            return 0
         case "capture-live":
             return _run_capture_live(config, args.iterations, args.slug)
         case "replay":
@@ -131,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_capture_daemon(config, args.iterations, args.limit, args.summary_every)
         case "report-analyses":
             return _run_report_analyses(config)
+        case "serve-dashboard":
+            return _run_serve_dashboard(config, args.host, args.port)
         case "inspect-book":
             return _run_inspect_book(config, args.token_id, args.outcome, args.reference_price)
         case _:
@@ -518,12 +593,27 @@ def _run_auto_analyze(config: BotConfig, iterations: int, limit: int) -> int:
 
 def _run_capture_daemon(config: BotConfig, iterations: int, limit: int, summary_every: int) -> int:
     client = GammaClient()
+    daemon_log = DaemonLog(config.daemon.event_log_path, config.daemon.summary_path)
+    run_id = _run_id()
     cycle = 0
     print("capture_mode=daemon")
     print(f"poll_interval_seconds={config.poll_interval_seconds}")
     print(f"candidate_limit={limit}")
     print(f"summary_every={summary_every}")
     print(f"analysis_log_path={config.analysis.log_path}")
+    print(f"daemon_event_log_path={config.daemon.event_log_path}")
+    print(f"daemon_summary_path={config.daemon.summary_path}")
+
+    daemon_log.append_event(
+        {
+            "timestamp": _now_iso(),
+            "event_type": "run_started",
+            "run_id": run_id,
+            "candidate_limit": limit,
+            "summary_every": summary_every,
+            "poll_interval_seconds": config.poll_interval_seconds,
+        }
+    )
 
     try:
         while iterations == 0 or cycle < iterations:
@@ -534,10 +624,26 @@ def _run_capture_daemon(config: BotConfig, iterations: int, limit: int, summary_
                 print("")
                 print(f"cycle={cycle}")
                 print(f"scan_error={exc}")
+                daemon_log.append_event(
+                    {
+                        "timestamp": _now_iso(),
+                        "event_type": "scan_error",
+                        "run_id": run_id,
+                        "cycle": cycle,
+                        "scan_error": str(exc),
+                    }
+                )
                 if summary_every > 0 and cycle % summary_every == 0:
                     print("")
                     print(f"periodic_summary_cycle={cycle}")
-                    _print_summary_snapshot(config)
+                    _write_and_print_summary_snapshot(
+                        config,
+                        daemon_log,
+                        run_id,
+                        cycle,
+                        candidate_count=None,
+                        summary_label="periodic collector summary",
+                    )
                 if iterations != 0 and cycle >= iterations:
                     break
                 time.sleep(config.poll_interval_seconds)
@@ -548,6 +654,18 @@ def _run_capture_daemon(config: BotConfig, iterations: int, limit: int, summary_
             print(f"candidate_count={len(candidates)}")
             if not candidates:
                 print("No BTC 5-minute candidates found in the current scan.")
+            daemon_log.append_event(
+                {
+                    "timestamp": _now_iso(),
+                    "event_type": "cycle_complete",
+                    "run_id": run_id,
+                    "cycle": cycle,
+                    "candidate_count": len(candidates),
+                    "message": "No BTC 5-minute candidates found in the current scan."
+                    if not candidates
+                    else "Analyzed BTC 5-minute candidates.",
+                }
+            )
 
             for candidate in candidates:
                 print(f"candidate_slug={candidate.slug}")
@@ -556,7 +674,14 @@ def _run_capture_daemon(config: BotConfig, iterations: int, limit: int, summary_
             if summary_every > 0 and cycle % summary_every == 0:
                 print("")
                 print(f"periodic_summary_cycle={cycle}")
-                _print_summary_snapshot(config)
+                _write_and_print_summary_snapshot(
+                    config,
+                    daemon_log,
+                    run_id,
+                    cycle,
+                    candidate_count=len(candidates),
+                    summary_label="periodic collector summary",
+                )
 
             if iterations != 0 and cycle >= iterations:
                 break
@@ -564,10 +689,35 @@ def _run_capture_daemon(config: BotConfig, iterations: int, limit: int, summary_
     except KeyboardInterrupt:
         print("")
         print("capture_daemon_stopped=keyboard_interrupt")
+        daemon_log.append_event(
+            {
+                "timestamp": _now_iso(),
+                "event_type": "run_stopped",
+                "run_id": run_id,
+                "cycle": cycle,
+                "message": "capture daemon stopped by keyboard interrupt",
+            }
+        )
 
     print("")
     print("final_summary:")
-    _print_summary_snapshot(config)
+    _write_and_print_summary_snapshot(
+        config,
+        daemon_log,
+        run_id,
+        cycle,
+        candidate_count=None,
+        summary_label="final collector summary",
+    )
+    daemon_log.append_event(
+        {
+            "timestamp": _now_iso(),
+            "event_type": "run_finished",
+            "run_id": run_id,
+            "cycle": cycle,
+            "message": "capture daemon finished",
+        }
+    )
     return 0
 
 
@@ -704,6 +854,123 @@ def _print_summary_snapshot(config: BotConfig) -> None:
     records = load_analysis_records(config.analysis.log_path)
     for line in build_analysis_summary(records):
         print(line)
+
+
+def _write_and_print_summary_snapshot(
+    config: BotConfig,
+    daemon_log: DaemonLog,
+    run_id: str,
+    cycle: int,
+    candidate_count: int | None,
+    summary_label: str,
+) -> None:
+    records = load_analysis_records(config.analysis.log_path)
+    summary_lines = build_analysis_summary(records)
+    summary_map = analysis_summary_dict(records)
+    payload = {
+        "timestamp": _now_iso(),
+        "run_id": run_id,
+        "last_cycle": cycle,
+        "last_candidate_count": candidate_count,
+        "last_updated": _now_iso(),
+        "analysis_summary": summary_map,
+    }
+    daemon_log.write_summary(payload)
+    daemon_log.append_event(
+        {
+            "timestamp": _now_iso(),
+            "event_type": "summary_snapshot",
+            "run_id": run_id,
+            "cycle": cycle,
+            "summary_label": summary_label,
+            "analysis_summary": summary_map,
+        }
+    )
+    for line in summary_lines:
+        print(line)
+
+
+def _run_replay(config: BotConfig, limit: int | None) -> int:
+    store = SnapshotStore(config.replay.snapshot_path)
+    snapshots = store.load_all()
+    if not snapshots:
+        print("No snapshots found for replay.")
+        return 1
+
+    if limit is not None:
+        snapshots = snapshots[:limit]
+
+    engine = StrategyEngine(config)
+    trader = PaperTrader(config)
+    total_trades = 0
+    winning_trades = 0
+    total_pnl = 0.0
+    pnls = []
+
+    for snapshot in snapshots:
+        report = engine.evaluate_binary_market(market=snapshot.market, books_by_outcome=snapshot.books_by_outcome)
+        events = trader.step(market=snapshot.market, report=report)
+        for event in events:
+            if event.event_type == "exit":
+                total_trades += 1
+                pnl = event.realized_pnl_usd
+                total_pnl += pnl
+                pnls.append(pnl)
+                if pnl > 0:
+                    winning_trades += 1
+
+    summary = trader.summary()
+    win_rate = winning_trades / total_trades if total_trades > 0 else 0
+    avg_pnl = total_pnl / total_trades if total_trades > 0 else 0
+    sharpe = _calculate_sharpe(pnls)
+
+    print(f"replayed_snapshots={len(snapshots)}")
+    print(f"total_trades={total_trades}")
+    print(f"winning_trades={winning_trades}")
+    print(f"win_rate={win_rate:.2%}")
+    print(f"total_pnl_usd={total_pnl:.4f}")
+    print(f"avg_pnl_per_trade={avg_pnl:.4f}")
+    print(f"sharpe_ratio={sharpe:.2f}")
+    print(f"final_realized_pnl_usd={summary['realized_pnl_usd']:.4f}")
+    print(f"final_unrealized_pnl_usd={summary['unrealized_pnl_usd']:.4f}")
+    return 0
+
+
+def _calculate_sharpe(pnls: list[float]) -> float:
+    if not pnls or len(pnls) < 2:
+        return 0.0
+    mean_return = sum(pnls) / len(pnls)
+    variance = sum((x - mean_return) ** 2 for x in pnls) / (len(pnls) - 1)
+    std_return = variance ** 0.5
+    if std_return == 0:
+        return 0.0
+    return mean_return / std_return * (252 ** 0.5)  # Annualized assuming daily
+    resolved_host = host or config.dashboard.host
+    resolved_port = port or config.dashboard.port
+    print(f"dashboard_url=http://{resolved_host}:{resolved_port}")
+    print(f"analysis_log_path={config.analysis.log_path}")
+    print(f"daemon_event_log_path={config.daemon.event_log_path}")
+    print(f"daemon_summary_path={config.daemon.summary_path}")
+    serve_dashboard(
+        resolved_host,
+        resolved_port,
+        DashboardServerConfig(
+            analysis_log_path=config.analysis.log_path,
+            daemon_event_log_path=config.daemon.event_log_path,
+            daemon_summary_path=config.daemon.summary_path,
+            recent_limit=config.dashboard.recent_limit,
+            refresh_seconds=config.dashboard.refresh_seconds,
+        ),
+    )
+    return 0
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _run_id() -> str:
+    return datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ")
 
 
 def _roadmap_text() -> str:
